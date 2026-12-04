@@ -1,0 +1,425 @@
+import sys
+import os
+import subprocess
+import shutil
+
+output_dir = config["output_dir"]
+bed_dir = config["bed_dir"]
+yaml_dir = config["filter_yaml_dir"]
+
+basecalled_bam_dir = config["basecalled_bam_dir"]
+bam_min_reads = config["bam_min_reads"]
+
+def has_reads(bam_file):
+    """Check if a BAM file contains at least bam_min_reads."""
+    result = subprocess.run(f"samtools view {bam_file} | head -n {bam_min_reads} | wc -l",
+                            shell=True, capture_output=True, text=True)
+    return int(result.stdout.strip()) >= bam_min_reads
+
+SAMPLES = [
+    os.path.basename(bam_file).split(".bam")[0]
+    for bam_file in os.listdir(basecalled_bam_dir)
+    if bam_file.endswith(".bam") and has_reads(os.path.join(basecalled_bam_dir, bam_file))
+]
+
+block_type = "phased" if config.get("use_phased_block", False) else "chromosome"
+
+rule_all_input = [
+    expand("{dir}/result/coverage_filtered/{bed}/histogram/{size}_{min}/{sample}.{bed}.chunk.{size}_{min}.coverage.png", dir=output_dir, sample=SAMPLES, size=config["bin_size"], bed=config["coverage_bed"] + ["merged_coverage"], min=config["min_overlap"]),
+    expand("{dir}/result/methylation_analysis/histogram/{sample}.{size}_{min}/histogram.done", dir=output_dir, sample=SAMPLES, size=config["bin_size"], min=config["min_overlap"]),
+    expand("{dir}/result/methylation_analysis/merged_filtered/{size}_{min}/{sample}.{yaml}.tsv", dir=output_dir, sample=SAMPLES, size=config["bin_size"], yaml=config["filter_yaml"], min=config["min_overlap"]),
+]
+
+DESTINATION_DIR = os.path.join(output_dir, "config")
+DESTINATION_FILE = os.path.join(DESTINATION_DIR, "configfile_copied.yaml")
+WORKFLOW_DIR = os.path.join(output_dir, "snakemakeWorkflows")
+
+# Get command line arguments
+args = sys.argv
+configfile_path = str("")
+
+# Check for the --configfile or -c flag
+if "--configfile" in args:
+    index_num = args.index("--configfile")
+    if index_num + 1 < len(args):
+        configfile_path = args[index_num + 1]
+elif "-c" in args:
+    index_num = args.index("-c")
+    if index_num + 1 < len(args):
+        configfile_path = args[index_num + 1]
+
+# Make the path absolute if found
+if configfile_path:
+    configfile_path = os.path.abspath(configfile_path)
+else:
+    pass
+
+if configfile_path and os.path.exists(configfile_path):
+    print(f"INFO: Copying config file from {configfile_path} to {DESTINATION_FILE}")
+    try:
+        os.makedirs(DESTINATION_DIR, exist_ok=True)
+        shutil.copy2(configfile_path, DESTINATION_FILE) # copy2 preserves metadata
+
+    except Exception as e:
+        # Halt execution if the critical copy fails
+        raise Exception(f"CRITICAL ERROR: Failed to copy config file. {e}")
+else:
+    # This happens if --configfile was not provided or the path was invalid
+    print("WARNING: No command-line config file was provided or found. Skipping copy.")
+
+rule all:
+    input:
+        rule_all_input,
+        f"{output_dir}/workflow_copied.txt",
+
+rule copy_workflows:
+    output: touch("{dir}/workflow_copied.txt"),
+    params:
+        source_dir = ".",
+        target_dir = WORKFLOW_DIR,
+        exclude = "--exclude .snakemake --exclude *.pdf --exclude test --exclude filter_criteria_yaml --exclude config",
+    shell:
+        """
+        mkdir -p {params.target_dir}
+        rsync -av --exclude '.*' {params.exclude} {params.source_dir}/ {params.target_dir}
+        """
+
+rule link_bam:
+    input:
+        bam = f"{basecalled_bam_dir}/{{sample}}.bam",
+    output:
+        link = "{dir}/linked_bam/{sample}.bam",
+    conda:
+        "./envs/whatshap.yaml",
+    shell:
+        """
+        ln -s {input.bam} {output.link}
+        """
+
+rule index_vcf:
+    input:
+        vcf = config["vcf_file_path"],
+    output:
+        vcf = "{dir}/vcf/phased.vcf.gz",
+        csi = "{dir}/vcf/phased.vcf.gz.csi",
+    conda:
+        "./envs/whatshap.yaml",
+    shell:
+        """
+        ln -s {input.vcf} {output.vcf}
+        bcftools index {output.vcf}
+        """
+
+rule index_reference:
+    input:
+        fasta = config["REF_fasta_path"],
+    output:
+        fasta =  "{dir}/reference/genome.fa",
+        fai = "{dir}/reference/genome.fa.fai",
+    conda:
+        "./envs/whatshap.yaml",
+    shell:
+        """
+        ln -s {input.fasta} {output.fasta}
+        samtools faidx {output.fasta}
+        """
+
+rule whatshap:
+    input:
+        vcf = "{dir}/vcf/phased.vcf.gz",
+        bam = "{dir}/linked_bam/{sample}.bam",
+        bai = "{dir}/linked_bam/{sample}.bam.bai",
+        ref = "{dir}/reference/genome.fa",
+    output:
+        bam = "{dir}/haplotagged_bam/{sample}.haplotagged.bam",
+        list = "{dir}/haplotagged_bam/{sample}.haplotagged.list",
+    log:
+        out =  "{dir}/haplotagged_bam/log/{sample}.haplotagged.out",
+        err =  "{dir}/haplotagged_bam/log/{sample}.haplotagged.err",
+    conda:
+        "./envs/whatshap.yaml",
+    shell:
+        """
+        whatshap haplotag -o {output.bam} --reference {input.ref} --output-haplotag-list {output.list} --ignore-read-groups {input.vcf} {input.bam} > {log.out} 2> {log.err}
+        """
+
+rule samtools_index:
+    input:
+        bam = "{sample}.bam",
+    output:
+        bai = "{sample}.bam.bai",
+    conda:
+        "./envs/whatshap.yaml",
+    shell:
+        """
+        samtools index {input.bam}
+        """
+
+rule filter_haplotagged_bam:
+    input:
+        bam = "{dir}/haplotagged_bam/{sample}.haplotagged.bam",
+    output:
+        bam = "{dir}/haplotagged_bam_filtered/{sample}.bam",
+    params:
+        filter = config["samtools_filter"]
+    conda:
+        "./envs/whatshap.yaml",
+    shell:
+        """
+        samtools view -bh {params.filter} -o {output.bam} {input.bam}
+        """
+
+rule create_bin_bed:
+    input:
+        fai = "{dir}/reference/genome.fa.fai",
+    output:
+        chunk_bed = "{dir}/bed/chunk/chunk_interval.{size}.bed",
+    params:
+        size = "{size}",
+    shell:
+        "python ./script/generate_chunk_interval_bed.py {input.fai} {params.size} {output.chunk_bed}"
+
+rule link_target_bed:
+    input:
+        target_bed = f"{bed_dir}/{{bed}}.bed",
+    output:
+        target_bed = "{dir}/bed/target/{bed}.bed",
+    shell:
+        "ln -s {input} {output}"
+
+rule merge_target_bed:
+    input:
+        target_bed = lambda wildcards: expand("{dir}/bed/target/{bed}.bed", dir = wildcards.dir, bed = config["target_bed"]),
+        chunk_bed = "{dir}/bed/chunk/chunk_interval.{size}.bed",
+    output:
+        merged_chunk_bed = "{dir}/bed/merged/merged_target.chunk.{size}.bed",
+    params:
+        temp_bed = "{dir}/bed/merged/temp_{size}.bed",
+    conda:
+        "./envs/bedtools.yaml",
+    shell:
+        """
+        cat {input.target_bed} | awk 'BEGIN {{FS="\t"; OFS="\t"}} {{print $1,$2,$3}}' | sort -k1,1V -k2,2n | bedtools merge > {params.temp_bed}
+        bedtools intersect -u -a {input.chunk_bed} -b {params.temp_bed} > {output.merged_chunk_bed}
+        rm {params.temp_bed}
+        """
+
+rule merge_coverage_bed:
+    input:
+        target_bed = lambda wildcards: expand("{dir}/bed/target/{bed}.bed", dir = wildcards.dir, bed = config["coverage_bed"]),
+        chunk_bed = "{dir}/bed/chunk/chunk_interval.{size}.bed",
+    output:
+        merged_chunk_bed = "{dir}/bed/merged/merged_coverage.chunk.{size}.bed",
+    params:
+        temp_bed = "{dir}/bed/merged/temp_{size}.bed",
+    conda:
+        "./envs/bedtools.yaml",
+    shell:
+        """
+        cat {input.target_bed} | awk 'BEGIN {{FS="\t"; OFS="\t"}} {{print $1,$2,$3}}' | sort -k1,1V -k2,2n | bedtools merge > {params.temp_bed}
+        bedtools intersect -u -a {input.chunk_bed} -b {params.temp_bed} > {output.merged_chunk_bed}
+        rm {params.temp_bed}
+        """
+
+rule chunk_each_target_bed:
+    input:
+        target_bed = "{dir}/bed/target/{bed}.bed",
+        chunk_bed = "{dir}/bed/chunk/chunk_interval.{size}.bed",
+    output:
+        target_chunk_bed = "{dir}/bed/chunk_each_target/{bed}.chunk.{size}.bed",
+    conda:
+        "./envs/bedtools.yaml",
+    shell:
+        "bedtools intersect -u -a {input.chunk_bed} -b {input.target_bed} > {output.target_chunk_bed}"
+
+ruleorder: coverage_merged_bed > coverage
+
+rule coverage:
+    input:
+        bam = "{dir}/haplotagged_bam_filtered/{sample}.bam",
+        bai = "{dir}/haplotagged_bam_filtered/{sample}.bam.bai",
+        fai = "{dir}/reference/genome.fa.fai",
+        target_chunk_bed = "{dir}/bed/chunk_each_target/{bed}.chunk.{size}.bed",
+    output:
+        count_bed =  "{dir}/result/coverage_filtered/{bed}/bed/{size}_{min}/{sample}.{bed}.chunk.{size}_{min}.counted.bed",
+        count_png = "{dir}/result/coverage_filtered/{bed}/histogram/{size}_{min}/{sample}.{bed}.chunk.{size}_{min}.coverage.png",
+    params:
+        min = "{min}",
+    conda:
+        "./envs/bedtools.yaml",
+    shell:
+        """
+        bedtools coverage -sorted -f {params.min} -g {input.fai} -a {input.target_chunk_bed} -b {input.bam} > {output.count_bed}
+        python ./script/coveragePlotFromBed.py {output.count_bed} --output {output.count_png} --column 4 --panel
+        """
+
+rule coverage_merged_bed:
+    input:
+        bam = "{dir}/haplotagged_bam_filtered/{sample}.bam",
+        bai = "{dir}/haplotagged_bam_filtered/{sample}.bam.bai",
+        fai = "{dir}/reference/genome.fa.fai",
+        merged_chunk_bed = "{dir}/bed/merged/merged_coverage.chunk.{size}.bed",
+    output:
+        count_bed =  "{dir}/result/coverage_filtered/merged_coverage/bed/{size}_{min}/{sample}.merged_coverage.chunk.{size}_{min}.counted.bed",
+        count_png = "{dir}/result/coverage_filtered/merged_coverage/histogram/{size}_{min}/{sample}.merged_coverage.chunk.{size}_{min}.coverage.png",
+    params:
+        min = "{min}",
+    conda:
+        "./envs/bedtools.yaml",
+    shell:
+        """
+        bedtools coverage -sorted -f {params.min} -g {input.fai} -a {input.merged_chunk_bed} -b {input.bam} > {output.count_bed}
+        python ./script/coveragePlotFromBed.py {output.count_bed} --output {output.count_png} --column 4 --panel
+        """
+
+rule phased_block_from_vcf:
+    input:
+        vcf = "{dir}/vcf/phased.vcf.gz",
+    output:
+        block_bed = "{dir}/bed/phased_block/phased.block.bed",
+    conda:
+        "./envs/whatshap.yaml",
+    shell:
+        """
+        bcftools query -f '%CHROM\t%POS\t[%PS]\n' {input.vcf} | \
+          awk '$3 != "." {{
+            # Create a unique key combining Chromosome and Phase Set ID
+            key = $1":"$3
+
+            if (!start[key]) {{
+              start[key] = $2
+              chrom[key] = $1
+              ps_id[key] = $3
+            }}
+            end[key] = $2
+          }}
+          END {{
+            for (k in start) {{
+              # Output format: Chrom, Start-1 (for 0-based BED), End, PhaseSetID
+              print chrom[k]"\t"(start[k]-1)"\t"end[k]"\t"ps_id[k]
+            }}
+          }}' | sort -k1,1V -k2,2n > {output.block_bed}
+        """
+
+rule chromosome_block_from_fai:
+    input:
+        fai = "{dir}/reference/genome.fa.fai",
+    output:
+        block_bed = "{dir}/bed/phased_block/chromosome.block.bed",
+    shell:
+        "python ./script/chromosomeBedFromFai.py {input.fai} -o {output.block_bed}"
+
+checkpoint split_bed_overlaps:
+    input:
+        block_bed = f"{{dir}}/bed/phased_block/{block_type}.block.bed",
+        merged_chunk_bed = "{dir}/bed/merged/merged_target.chunk.{size}.bed"
+    output:
+        directory("{dir}/bed/merged_{size}_parsed/")
+    conda:
+        "./envs/bedtools.yaml",
+    shell:
+        """
+        set -ex  # -e exits on error, -x prints every command to the log for debugging
+        mkdir -p {output}
+
+        # Define a unique temp file for this job
+        TEMP_BED=$(mktemp)
+
+        while read -r chrom start end block_name rest || [ -n "$chrom" ]; do
+            if [[ -z "$chrom" || "$chrom" == "chrom" ]]; then continue; fi
+
+            clean_name=$(echo "${{block_name}}" | sed 's/[^a-zA-Z0-9._-]/_/g')
+            overlap_id="${{chrom}}_${{clean_name}}"
+
+            echo -e "${{chrom}}\\t${{start}}\\t${{end}}" > "$TEMP_BED"
+
+            # Run intersect into the unique file
+            # We redirect stderr to /dev/null to keep logs clean of the GL~ warnings
+            ITER_OUT=$(mktemp --tmpdir="." "temp_XXXXXX.bed")
+
+            bedtools intersect -u -a {input.merged_chunk_bed} -b "$TEMP_BED" > "$ITER_OUT" 2>/dev/null || true
+
+            if [ -s "$ITER_OUT" ]; then
+                mv "$ITER_OUT" {output}/${{overlap_id}}.bed
+            else
+                rm -f "$ITER_OUT"
+            fi
+        done < {input.block_bed}
+
+        rm -f "$TEMP_BED"
+        """
+
+rule analyze_haplotagged_bam:
+    input:
+        bed = "{dir}/bed/merged_{size}_parsed/{overlap_id}.bed",
+        bam = "{dir}/haplotagged_bam_filtered/{sample}.bam",
+        bai = "{dir}/haplotagged_bam_filtered/{sample}.bam.bai",
+    output:
+        tsv = "{dir}/result/methylation_analysis/block/{size}_{min}/{sample}.merged_{size}.{overlap_id}.tsv",
+    params:
+        threshold = config["methylation_threshold"],
+        min = "{min}",
+    conda:
+        "./envs/modbampy.yaml"
+    shell:
+        "python ./script/analyzeHaplotaggedBamReads_v2.py --bam {input.bam} --bed {input.bed} --threshold {params.threshold} --min_overlap {params.min} --out {output.tsv}"
+
+def get_targets(wildcards):
+    checkpoint_output = checkpoints.split_bed_overlaps.get(**wildcards).output[0]
+
+    # Identify which overlap_ids were actually created
+    res = glob_wildcards(os.path.join(checkpoint_output, "{overlap_id}.bed"))
+
+    # Return list of final TSV files to be generated
+    return expand(
+        "{dir}/result/methylation_analysis/block/{size}_{min}/{sample}.merged_{size}.{overlap_id}.tsv",
+        dir=wildcards.dir,
+        size=wildcards.size,
+        min=wildcards.min,
+        sample=wildcards.sample,
+        overlap_id=res.overlap_id
+    )
+
+rule aggregate:
+    input:
+        tsv_list = get_targets
+    output:
+        tsv = "{dir}/result/methylation_analysis/merged/{size}_{min}/{sample}.{size}_{min}.tsv",
+    shell:
+        """
+        FILE_LIST="{output.tsv}.list.txt"
+        printf "%s\\n" {input.tsv_list} > "$FILE_LIST"
+
+        python ./script/merge_result_tsv.py "$FILE_LIST" -o {output.tsv}
+
+        rm "$FILE_LIST"
+        """
+
+rule histogram:
+    input:
+        tsv = "{dir}/result/methylation_analysis/merged/{size}_{min}/{sample}.{size}_{min}.tsv",
+    output:
+        done = "{dir}/result/methylation_analysis/histogram/{sample}.{size}_{min}/histogram.done",
+    params:
+        outdir = "{dir}/result/methylation_analysis/histogram/{sample}.{size}_{min}"
+    conda:
+        "./envs/bedtools.yaml",
+    shell:
+        "python ./script/generate_histograms.py {input.tsv} -o {params.outdir}"
+
+rule link_yaml:
+    input:
+        config = f"{yaml_dir}/{{yaml}}.yaml",
+    output:
+        config = "{dir}/filter_criteria_yaml/{yaml}.yaml",
+    shell:
+        "ln -s {input.config} {output.config}"
+
+rule filter_tsv_with_yaml:
+    input:
+        tsv = "{dir}/result/methylation_analysis/merged/{size}_{min}/{sample}.{size}_{min}.tsv",
+        config = "{dir}/filter_criteria_yaml/{yaml}.yaml",
+    output:
+        tsv = "{dir}/result/methylation_analysis/merged_filtered/{size}_{min}/{sample}.{yaml}.tsv",
+    shell:
+        "python ./script/filter_tsv_with_yaml_v2.py {input.tsv} {output.tsv} --config {input.config}"

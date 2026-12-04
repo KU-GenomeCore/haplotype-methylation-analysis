@@ -1,0 +1,13 @@
+channels:
+  - bioconda
+  - conda-forge
+dependencies:
+  - python=3.10.18
+  - bioconda::pysam=0.23.3
+  - conda-forge::scikit-learn=1.7.2
+  - conda-forge::scipy=1.15.2
+  - conda-forge::pandas=2.3.3
+  - conda-forge::numpy=2.2.6
+  - pip=25.2
+  - pip:
+      - modbampy==0.10.0

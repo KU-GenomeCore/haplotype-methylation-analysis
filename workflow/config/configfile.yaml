@@ -1,0 +1,28 @@
+## project output directory
+output_dir: "/path/to/output/dir"
+
+## input bam file directory
+basecalled_bam_dir: "/path/to/bam/dir"
+
+## input vcf file
+vcf_file_path: "/path/to/vcf/dir/whatshap_B6N2_PWK_merged_SNP_INDEL.filtered.PASS_snps_indels_specificSNP_phased.sorted.vcf.gz"
+
+## reference fasta file
+REF_fasta_path: "/path/to/ref/dir/GRCm38.primary_assembly.genome.fa"
+
+## target bed files
+bed_dir: "/path/to/bed/dir"
+target_bed: ["Target_region_merged_9kb", "CpgIslandExt-GRCm38-mouse-mod", "Focused_gene_list_chr_1Mb", "Merged_ge150CpGs" ] ## bed file names infront of ".bed"
+coverage_bed: ["CpgIslandExt-GRCm38-mouse-mod", "Focused_gene_list_chr_1Mb", "Merged_ge150CpGs"] ## bed file names infront of ".bed"
+
+## filter conditions
+filter_yaml_dir: "/path/to/filter_yaml/dir"
+filter_yaml: ["HP1_hyper_HP2_hypo_v1", "HP2_hyper_HP1_hypo_v1"]
+
+## parameters
+samtools_filter: '-F 2048 -q 10 -e "[qs] >= 10"'
+use_phased_block: False
+methylation_threshold: 0.8
+min_overlap: ["1"]
+bin_size: ["1000"]
+bam_min_reads: 100

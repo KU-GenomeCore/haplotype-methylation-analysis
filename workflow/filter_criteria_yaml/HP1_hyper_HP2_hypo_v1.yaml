@@ -1,0 +1,15 @@
+filter_condition: >
+  (N_All < 200) &
+  (N_HP1_ratio > 0.25) &
+  (N_HP2_ratio > 0.25) &
+  (Log2FC_HP2_vs_HP1 < -1) &
+  (Mean_Diff_HP2_HP1 < -0.2) &
+  (N_HP1 > 9) &
+  (N_HP2 > 9) &
+  (Mean_CpG_Per_Read_HP1 > 9) &
+  (Mean_CpG_Per_Read_HP2 > 9)
+
+string_filters:
+  - column: "Region"
+    match: "chrY"
+    action: "exclude"

@@ -1,0 +1,8 @@
+channels:
+  - bioconda
+  - conda-forge
+dependencies:
+  - python=3.10.18
+  - bioconda::samtools = 1.21
+  - bioconda::whatshap = 2.3
+  - bioconda::bcftools = 1.21
